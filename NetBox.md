@@ -1300,9 +1300,9 @@ sudo docker compose exec -u root netbox /opt/netbox/venv/bin/python /opt/netbox/
 
 Однако, возможны проблемы не только на стороне сервиса, но и на стороне клиента:
 
-![Отображение OpenStreetMap в Safari](image-1.png)
+![Отображение OpenStreetMap в Safari](Images/image-1.png)
 
-![Отображение OpenStreetMap в Chrome](image.png)
+![Отображение OpenStreetMap в Chrome](Images/image.png)
 
 Причина в разной политике отправки HTTP-заголовка `Referer` между двумя браузерами при переходе с незащищённого `http://10.1.10.88:8000` на защищённый `https://openstreetmap.org` (понижение/повышение протокола HTTP → HTTPS):
 1. Волонтёрские серверы OpenStreetMap (`tile.openstreetmap.org`) жёстко требуют наличия заголовка `Referer` (или специфичного `User-Agent`), чтобы отсекать массовый парсинг и анонимные запросы. Если заголовок `Referer` пустой — сервер мгновенно отдаёт картинку-заглушку "403 Access blocked" (которая и наблюдается в Chrome).
