@@ -29,7 +29,7 @@ ui = true
 disable_mlock = true
 
 storage "raft" {
-  path    = "/openbao-docker/data"
+  path    = "/openbao/data"
   node_id = "node1"
 }
 
