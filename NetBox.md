@@ -1035,7 +1035,7 @@ _Таблица 1. Сравнение архитектурных подходо�
 Чтобы по инструкции можно было легко ориентироваться под любую задачу, каждый шаг разбит с помощью маркеров-тегов:
 - [1] — Только `netbox-fms`: волокна, муфты, сварки на стандартном PostgreSQL.
 - [2] — `netbox-fms` + `netbox-pathways`: добавляем учет колодцев, труб и кабельной канализации; технически плагин pathways построен на GeoDjango, поэтому требует PostGIS, но на этом этапе мы еще не подключаем картографические подложки/тайлы.
-• [3] — Весь набор с картами: полноценная визуализация трасс на интерактивной карте с выбором системы координат SRID и подключением тайловых серверов / геоданных.
+- [3] — Весь набор с картами: полноценная визуализация трасс на интерактивной карте с выбором системы координат SRID и подключением тайловых серверов / геоданных.
 
 ##### Шаг 1. Резервное копирование базы данных [1], [2], [3]
 Я буду использовать описанный ранее интерактивный вариант:
@@ -1072,6 +1072,7 @@ postgres (PostgreSQL) 18.7
 services:
   postgres:
     image: docker.io/postgis/postgis:18-3.7     # Указываем совместимую версию из таблицы совместимости
+
   netbox:
     image: netbox:v4.7.5-fms-pathways           # Новое название образа
     pull_policy: never                          # Запрет Docker искать или скачивать этот образ из интернета
@@ -1097,7 +1098,6 @@ services:
   netbox-housekeeping:
     image: netbox:v4.7.5-fms-pathways           # Новое название образа
     pull_policy: never                          # Запрет Docker искать или скачивать этот образ из интернета
-    image: netbox:latest-plugins
     dns:
       - 10.1.111.254
       - 8.8.8.8
@@ -1196,8 +1196,10 @@ PLUGINS_CONFIG = {
         'allow_coordinates_saving': True,
         'always_save_coordinates': True,
     },
-    'netbox_fms': {},                       # Настройка плагина netbox_fms [1] [2] [3]
-    'netbox_pathways': { },                 # Настройка плагина netbox_pathways [2] [3]
+    'netbox_fms': {},                        # Настройка плагина netbox_fms [1] [2] [3]
+    'netbox_pathways': {                     # Настройка плагина netbox_pathways [2] [3]
+      'srid': 4326,                          # Обязательная настройка [2] [3]
+    },
 }
 ```
 
@@ -1392,226 +1394,205 @@ python manage.py generate_qgis_project \
 1. Создайте в QGIS временный слой (или слой GeoPackage), нарисуйте в нем новые точки/линии поверх межевого плана.
 2. Экспортируйте их в GeoJSON и отправьте в REST API NetBox (/api/plugins/pathways/) простым скриптом, либо подключите базу PostGIS NetBox напрямую в QGIS (через Слой -> Добавить слой -> Добавить слои PostGIS), если у вашего ПК есть прямой сетевой доступ к порту 5432 PostgreSQL.
 
-###### Интеграция через веб-сервер (ДОДЕЛАТЬ)
-Если проект выходит за рамки общедоступных карт и настольной работы инженера в `QGIS` — когда нужны детальные планы закрытых территорий, схемы внутриплощадочных сетей, границы земельных участков по межеванию или офлайн-кэш для контуров без доступа в интернет — подложки приходится готовить и раздавать самостоятельно. Веб-движок карты в `netbox-pathways` не умеет напрямую читать векторные форматы или локальные базы, поэтому исходные материалы конвертируются в набор стандартных тайлов `{z}/{x}/{y}.png` (или проксируются с кэшированием). Для этих задач поднимается сторонний `Nginx` в виде изолированного Docker-контейнера в сети `gitopsnet` с привязкой к выделенному listener-адресу: он берет на себя быструю статическую раздачу тайлов и управление заголовками доступа, обеспечивая единую карту в браузере для всей команды.
+###### Работа с локальными картами
+Если проект выходит за рамки общедоступных карт и настольной работы инженера в `QGIS` — когда нужны детальные планы закрытых территорий, схемы внутриплощадочных сетей, границы земельных участков по межеванию или офлайн-кэш для контуров без доступа в интернет — подложки приходится готовить и раздавать самостоятельно. Веб-движок карты в `netbox-pathways` не умеет напрямую читать векторные форматы или локальные базы, поэтому исходные материалы конвертируются в набор стандартных тайлов `{z}/{x}/{y}.png` (или проксируются с кэшированием).
 
-Подготовим картографические данные (тайлы). Для этого, независимо от исходного формата (чертеж AutoCAD, межевой план МСК или скан), перед передачей в Nginx данные необходимо привести к стандартной сетке XYZ-тайлов (256×256 пикселей в проекции `EPSG:3857`):
-1. Открываем исходный чертеж или кадастровый слой в `QGIS`, привязываем к координатам и убеждаемся, что он корректно ложится поверх фонового слоя OSM.
-2. В панели инструментов анализа (Processing Toolbox) запустите Генерировать тайлы XYZ (Каталог) (Generate XYZ tiles (Directory)).
-3. Укажите диапазон масштабов (например, 14–21) и сохраните результат в директорию на сервере, например /opt/netbox-tiles/custom_plan/ (внутри образуется структура папок {z}/{x}/{y}.png).
+Поскольку город Ростов-на-Дону небольшой (порядка 150–250 тыс. участков), векторный слой границ всего города в формате `PMTiles` / `MBTiles` занимает всего десятки мегабайт. Мы поднимем на своём сервере рядом с NetBox локальный тайл-сервер, работающий даже без наличия доступа к Интернет и с откликом < 5 мс.
 
-...
+Так как в NetBox плагин `Topology Views` использует карты со стандартные растровые PNG-тайлы (`{z}/{x}/{y}.png`), удобнее всего собрать готовый файл `rostov.mbtiles`, в котором сразу объединить подложку улиц/зданий и контуры кадастровых участков Ростова-на-Дону.
 
-```YAML
+Для подготовки тайлов опять понадобится бесплатная программа QGIS.
+
+Запускаем QGIS и создаем новый проект:
+
+![Новый проект QGIS](Images/NetBox31.png)
+
+В левой панели `Браузер` (`Browser`) раскрываем раздел `XYZ Tiles` и дважды кликаем на `OpenStreetMap` (или добавьте новый слой `Esri` с URL `https://arcgisonline.com{z}/{y}/{x}`):
+
+![Добавления слоя OSM](Images/NetBox32.png)
+
+Теперь можно выставить нужный масштаб, приблизив карту на Ростов-на-Дону с нужным запасом, например от Западного до Аксая и от Северного до Батайска.
+
+![Масштабирование слоя OSM](Images/NetBox33.png)
+
+Подключим плагин (если он не был до сих пор подключен): в верхнем меню QGIS кликаем  `Модули` (`Plugins`) → `Управление модулями` (`Manage and Install Plugins`).
+
+Находим в поиска и устанавливаем плагин `Rosreestr Tools` или `NSPD` (если плагин просит авторизацию, войдите один раз через встроенное окно браузера — это нужно только на время выгрузки).
+
+В моем случае, плагин имел название `rosreest-search-qgis-plugin`:
+
+![Окно свойст плагина rosreest-search-qgis-plugin](Images/NetBox34.png)
+
+В главном меню переходим `Plugins` (`Модули`) → `Поиск по ПКК НСПД` → `Поиск по Публичной кадастровой карте НСПД`, в резульате чего открывается окно плагина:
+
+![Рабочее окно плагина rosreest-search-qgis-plugin](Images/NetBox35.png)
+
+В разделе «Публичная кадастровая карта. Добавить слой» нажмаем на первый выпадающий список (сразу под надписью) и выберите «Земельные участки» (или «Объекты недвижимости»), после чего слой автоматически появится в левой панели `Layers` в QGIS и нарисует красные границы поверх карты. Аналогично можно включить дополнительные слои объектов, границ и т.д.
+
+После добавления необходимых слоев, надо закрыть окно плагина (красный крестик в левом верхнем углу окна) и вернуться на главный экран QGIS:
+
+![Главный экран QGIS с включенными слоями плагина rosreest-search-qgis-plugin](Images/NetBox36.png)
+
+При желании можно увеличить масштаб и рассмотреть слои, включая и выключая их в списке слоев:
+
+![Вариант слоев 1](Images/NetBox37.png)
+
+![Вариант слоев 2](Images/NetBox38.png)
+
+В разделе «НСПД, картооснова. Добавить слой» или «Сторонние картоосновы. Добавить слой» можно выбрать подложку улиц (например, Esri или OSM), если есть желание заменить текущую.
+
+Перед генерацией тайлов, необходимо проверить, что красные границы участков отрисовались поверх улиц и результирующий набор слоев удовлетворяет задаче.
+
+Для генерации файла тайлов `rostov.mbtiles` переходим в меню `Processing` (`Анализ данных`) → `Toolbox` (`Инструменты анализа`). В открывшейся правой панели раскройте список `Raster tools` (`Растровые инструменты`) и выбираем пункт `Generate XYZ tiles (MBTiles).
+
+Выставляем следующие параметры:
+- `Extent`: выбераем `Use Current Map Canvas Extent` (`Использовать экран охвата карты`);
+-	`Minimum zoom`: `10`;
+- `Maximum zoom`: `20`;
+- `Tile format`: `PNG`;
+- `Output file`: сохраняем как `rostov.mbtiles`.
+
+![Окно генератора тайлов](Images/NetBox39.png)
+
+После заполнения нажмаем `Run` и ожидаем завершения процесса.
+
+Как только файл тайлов будет готов, можно перейти к контейнеру тайлового сервера. Создадим для для него инфраструктуру папок:
+```bash
+mkdir -p /opt/tileserver-docker/data
+```
+
+Перенесем файл тайлов на сервер:
+```bash
+scp ./rostov.mbtiles window@10.1.10.25:/opt/tileserver-docker/data/rostov.mbtiles
+```
+
+и создадим конфигурацию контейнера:
+```bash
+tee /opt/tileserver-docker/docker-compose.yml > /dev/null << 'EOF'
 services:
-  tiles-nginx:
-    image: nginx:alpine
-    container_name: netbox-tiles-nginx
+  tileserver:
+    image: maptiler/tileserver-gl-light:latest
+    container_name: tileserver
     restart: unless-stopped
     ports:
-      - "10.1.111.11:80:80"
-    volumes:
-      - /opt/nginx-tiles/default.conf:/etc/nginx/conf.d/default.conf:ro
-      - /opt/netbox-tiles:/usr/share/nginx/html:ro
+      - "5000:8080"
     networks:
+      - default
       - gitopsnet
+    volumes:
+      - /opt/tileserver-docker/data:/data
+    command: --mbtiles /data/rostov.mbtiles
 
 networks:
   gitopsnet:
     external: true
+EOF
 ```
 
-----
-
-Для подключения публичной кадастровой карты (Росреестр / НСПД) в `netbox-pathways` разворачивается связка из двух Docker-контейнеров — `MapProxy` и `Nginx` — в директории `/opt/netbox-maps-docker` с привязкой к выделенному адресу `10.1.111.11:80` внутри сети `gitopsnet`. Поскольку портал НСПД отдаёт данные по протоколу `WMS` и требует корректных заголовков `Referer` и `Access-Control-Allow-Origin` (`CORS`), `MapProxy` переводит запросы в стандартную сетку тайлов `{z}/{x}/{y}.png` и кэширует их на диске, а `Nginx` выступает единой точкой входа для браузеров пользователей.
-
-> Портал НСПД (`nspd.gov.ru`) блокирует прямые запросы из сторонних браузерных приложений, если не переданы корректные заголовки, из-за чего `Leaflet` в `NetBox` отклоняет картинки.
-
-Создадим, сначала, рабочую структуру директорий:
+Далее, можно запустить раздачу тайлов на сервере `vmSoT01`:
 ```bash
-sudo mkdir -p /opt/netbox-maps-docker/{nginx,mapproxy}
-cd /opt/netbox-maps-docker
+cd /opt/tileserver-docker && sudo docker compose up -d
 ```
 
-Слой кадастровых границ НСПД является прозрачным: на нём отображаются только контуры земельных участков и их номера. Чтобы инженеры видели кадастровое деление поверх реальных улиц и зданий, настроим в `MapProxy` композитный слой `osm_cadastre`, который склеивает подложку `OpenStreetMap` и данные Росреестра в единую картинку.
-
-Создаем файл настройки `MapProxy` (`/opt/netbox-maps-docker/mapproxy/mapproxy.yaml`):
-```YAML
-services:
-  tms:
-    use_grid_names: true
-    origin: 'nw'
-
-layers:
-  - name: osm_cadastre
-    title: OpenStreetMap + Cadastre NSPD
-    sources: [osm_cache, nspd_cadastre_cache]
-
-caches:
-  osm_cache:
-    grids: [webmercator]
-    sources: [osm_source]
-    cache:
-      type: file
-      directory: /mapproxy/cache_data/osm
-
-  nspd_cadastre_cache:
-    grids: [webmercator]
-    sources: [nspd_wms]
-    cache:
-      type: file
-      directory: /mapproxy/cache_data/nspd
-
-sources:
-  osm_source:
-    type: tile
-    url: https://tile.openstreetmap.org/%(z)s/%(x)s/%(y)s.png
-    grid: webmercator
-    http:
-      headers:
-        User-Agent: Mozilla/5.0 (NetBox Pathways Tile Proxy)
-
-  nspd_wms:
-    type: wms
-    req:
-      url: https://nspd.gov.ru/api/aeggis/v3/36048/wms
-      layers: '36048'
-      transparent: true
-      format: image/png
-    supported_srs: ['EPSG:3857']
-    http:
-      ssl_no_cert_checks: true
-      headers:
-        Referer: https://nspd.gov.ru/map
-        User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
-
-grids:
-  webmercator:
-    base: GLOBAL_WEBMERCATOR
+Проверим работу, прочитав логи запуска контейнера:
+```bash
+admin@vmSoT01:/opt/tileserver-docker$ sudo docker compose logs -f
+tileserver  | Starting tileserver-gl-light v5.7.0
+tileserver  | [INFO] Automatically creating config file for /data/rostov.mbtiles
+tileserver  | [INFO] Only a basic preview style will be used.
+tileserver  | [INFO] See documentation to learn how to create config.json file.
+tileserver  | [INFO] Loading data source from: /data/rostov.mbtiles
+tileserver  | WARN: MBTiles not in "openmaptiles" format. Serving raw data only...
+tileserver  | Run with --verbose to see the config file here.
+tileserver  | [SECURITY WARNING] Host header poisoning mitigation is NOT enabled.
+tileserver  |   Response URLs may be built from untrusted Host/X-Forwarded-* headers.
+tileserver  |   For production, set --public_url or allowedHosts in config/options or TILESERVER_GL_ALLOWED_HOSTS env.
+tileserver  | Starting server
+tileserver  | Listening at http://[::]:8080/
+tileserver  | Startup complete
+tileserver  | GET /health 200 2 - 10.221 ms
+tileserver  | GET /health 200 2 - 1.783 ms
 ```
 
-Переходим к конфигурированию `Nginx`. Контейнер `Nginx` принимает входящие HTTP-запросы на адрес `10.1.111.11:80`, добавляет необходимые заголовки `Access-Control-Allow-Origin` (`CORS`), чтобы браузер с домена NetBox не блокировал загрузку изображений с другого IP-адреса, и передает запрос в `MapProxy` по внутреннему имени контейнера в сети `gitopsnet`.
+или открыть в браузере ссылку [`http://10.1.10.25:5000/data/rostov/16/39995/23015.png`](http://10.1.10.25:5000/data/rostov/16/39995/23015.png), указывающую на центр Ростова-на-Дону. Если тайл с разметкой получен в браузере, то можно заключить, что тайловый сервер работаем и нам осталось только подключить его в качестве слоя в NetBox.
 
-Создаем файл настройки Nginx (`/opt/netbox-maps-docker/nginx/default.conf`):
+> _Внимание_: поскольку в `plugins.py` монтируется директория `/opt/netbox-docker/configuration` в контейнер (обычно как том `./configuration:/etc/netbox/config:z,ro`), пересобирать Docker-образ NetBox не придётся — достаточно обновить конфиги и перезапустить контейнеры.
+
+Добавим проксирование тайлов через Nginx (если он еще не установлен, можно воспользоваться частью, посвященной [подготовительным действиям](https://github.com/abeskrovny/IaaC/blob/main/Prepare.md)).
+
+Нам необходимо добавить проксирование тайлов в `/opt/nginx-docker/conf.d/default.conf`.
+
+Если у нас не используется реверс-прокси, то файл конфигурации будет выглядеть следующим образом:
 ```conf
 server {
     listen 80;
-    server_name _;
+    server_name _; # Принимает запросы на любой IP или домен этого сервера
 
-    # Встроенный DNS-сервер Docker для разрешения имени netbox-mapproxy иначе он будет их пытаться резолвить в DNS
-    resolver 127.0.0.11 valid=30s;
-
-    # Проксирование запросов тайлов в контейнер netbox-mapproxy
-    location ~ ^/cadastre/(\d+)/(\d+)/(\d+)\.png$ {
-        proxy_pass http://netbox-mapproxy:8080/tms/1.0.0/osm_cadastre/webmercator/$1/$2/$3.png;
+    location /tiles/ {
+        proxy_pass http://tileserver:8080/data/rostov/;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
 
-        # Разрешаем кросс-доменные запросы из веб-интерфейса NetBox
+        # Разрешаем браузеру загружать тайлы со страницы NetBox, открытой на другом порту (CORS)
         add_header Access-Control-Allow-Origin *;
-        add_header Access-Control-Allow-Methods "GET, OPTIONS";
-        add_header Cache-Control "public, max-age=86400";
+
+        expires 30d;
+        add_header Cache-Control "public, no-transform";
     }
 }
 ```
 
-Опишем стек в Docker Compose (`/opt/netbox-maps-docker/docker-compose.yml`):
-```YAML
-services:
-  mapproxy:
-    image: kartoza/mapproxy:latest
-    container_name: netbox-mapproxy
-    restart: unless-stopped
-    environment:
-      - PRODUCTION=false
-      - PROCESSES=4
-      - CHEAPER=1
-      - THREADS=4
-    volumes:
-      - /opt/netbox-maps-docker/mapproxy:/mapproxy
-    networks:
-      - gitopsnet
+Если же мы используем Nginx и как реверсивный прокси, до необходимо добавить блок `location /tiles/` внутрь серверного блока относящегося к контейнеру NetBox (так как браузер открывает NetBox по домену `netbox.*`, запросы к `/tiles/` пойдут именно в этот виртуальный хост):
+```conf
+# 2. NetBox
+server {
+    listen 80;
+    server_name ~^netbox\..+$;
 
-  tiles-nginx:
-    image: nginx:alpine
-    container_name: netbox-tiles-nginx
-    restart: unless-stopped
-    ports:
-      - "10.1.111.11:80:80"
-    volumes:
-      - /opt/netbox-maps-docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
-    depends_on:
-      - mapproxy
-    networks:
-      - gitopsnet
+    client_max_body_size 25m;
 
-networks:
-  gitopsnet:
-    external: true
+    location /tiles/ {                                      # Вставляем этот раздел
+        proxy_pass http://tileserver:8080/data/rostov/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        expires 30d;
+        add_header Cache-Control "public, no-transform";
+    }
+
+    location / {
+        proxy_pass http://netbox-docker-netbox-1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
 ```
 
-и произведем запуск контейнера:
+Применяем настройки в контейнере Nginx:
 ```bash
-sudo docker compose up -d
+cd /opt/nginx-docker && sudo docker exec nginx-proxy nginx -t && sudo docker exec nginx-proxy nginx -s reload
 ```
 
-После этого необходимо убедиться, что оба контейнера перешли в состояние `Up`, а `Nginx` отдает готовый PNG-тайл со склеенными улицами и кадастровыми границами:
-```bash
-docker ps --filter "name=netbox-"
-curl -I http://10.1.111.11/cadastre/15/20001/11625.png
-```
-
-В ответе должны присутствовать статус `HTTP/1.1 200 OK`, заголовок Content-Type: `image/png` и `Access-Control-Allow-Origin: *`.
-
-Если Nginx отдает запрошенные данные, то осталось только добавить в раздел 'map_base_layers' конфигурационного файла плагинов NetBox (`/opt/netbox-docker/configuration/plugins.py`) провайдера тайлов:
+Добавляем слой кадастра в `/opt/netbox-docker/configuration/plugins.py` в раздел 'map_base_layers' конфигурации плагина 'netbox_pathways':
 ```python
             {
-                'name': 'Кадастровая карта: OpenStreetMap + НСПД',
-                'url': 'http://10.1.111.11/cadastre/{z}/{x}/{y}.png',
-                'attribution': 'OpenStreetMap & Росреестр (НСПД)',
-                'maxNativeZoom': 20,
+                'name': 'Кадастр НСПД (Ростов-на-Дону)',
+                'url': '/tiles/{z}/{x}/{y}.png',
+                'attribution': 'НСПД Росреестр (локальный кэш)',
+                'maxNativeZoom': 18,
             },
 ```
 
-и перезапустить службы NetBox для применения настроек:
+и перезапускаем NetBox и `netbox-worker`:
 ```bash
-docker compose -f /opt/netbox-docker/docker-compose.yml restart netbox netbox-worker
+cd /opt/netbox-docker && sudo docker compose restart netbox netbox-worker
 ```
 
-У меня были проблемы с получением контейнера `mapproxy` - сервер рвал соединение через 20 минут активности, но слить контейнер за это время не получалось. Тогда я решил слить в офисе и перенести на флэшке. Это делается следующим образом. Скачиваем контейнер и сохраняем из Docker-хранилища предварительно сжав его:
-```bash
-docker pull kartoza/mapproxy:latest
-docker save kartoza/mapproxy:latest | gzip > ~/mapproxy.tar.gz
-```
-
-Переношу на свой ноут:
-```bash
-scp mapproxy.tar.gz admin@192.168.10.32:~/Downloads/
-```
-
-и, в последствии аналогичным образом копирую на целевой сервер.
-
-Устанавливаем образ в Docker:
-```bash
-sudo docker load -i mapproxy.tar.gz
-```
-
-Проверяем установку:
-```bash
-sudo docker images | grep map*
-```
-
-и, если все ОК, поднимаем контейнер:
-```bash
-cd /opt/netbox-maps-docker
-sudo docker compose up -d
-```
-
-Если при переносе с другой машины образ загрузился под другим именем (например, `mirror.gcr.io/kartoza/mapproxy:latest`), а `docker-compose.yml` требует `kartoza/mapproxy:latest`, необходимо просто добавить ему нужный тег:
-```bash
-sudo docker tag <текущее_имя_или_IMAGE_ID> kartoza/mapproxy:latest
-```
-
-Но при всем этом, дело уперолось в наши ебаные госорганы, которые умеют только создавать прыгалки. Так что придется решение данной подложки отложить до лучших времен.
+После проверки можно убрать проброс порта `5000:8080` из `/opt/tileserver-docker/docker-compose.yml` и сделать `sudo docker compose up -d`, чтобы порт `5000` не торчал на интерфейсе сервера - Nginx всё равно ходит в контейнер по внутренней сети `gitopsnet` на порт `8080`.
 
 ###### Геометрия сайта [3]
 Определять геометрию площадки (`Site Geometry`) в `netbox-pathways` нужно для четырёх практических задач, хотя по своей сути это является факультативным действием:
